@@ -1,0 +1,478 @@
+// Builds one target. Stonecutter runs this script once per "<minecraft>-<loader>" project in settings.gradle.kts.
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+plugins {
+    id 'dev.kikugie.loom-back-compat' apply false
+    id 'net.neoforged.moddev' version '2.0.148' apply false
+    id 'com.gradleup.shadow' version '9.6.1' apply false
+}
+
+def mc = sc.current.version
+def loader = sc.current.project.split('-', 2)[1]
+def at = { String predicate -> sc.current.parsed.matches(predicate) }
+def prop = { String name -> sc.properties.get(name) }
+def modVersion = providers.gradleProperty('mod_version').get()
+def javaVersion = at('>=26.1') ? 25 : at('>=1.20.5') ? 21 : at('>=1.18') ? 17 : at('>=1.17') ? 16 : 8
+
+// ModDevGradle knows NeoForge from 20.4 on; Architectury Loom builds NeoForge 20.2 (see settings.gradle.kts).
+def loomNeoForge = loader == 'neoforge' && at('<1.20.4')
+def moddev = loader == 'neoforge' && !loomNeoForge
+apply plugin: moddev ? 'net.neoforged.moddev' : 'dev.kikugie.loom-back-compat'
+
+version = modVersion
+base { archivesName = "infiniteportals-${loader}-${mc}" }
+
+if (moddev) {
+    neoForge {
+        version = prop('deps.neoforge')
+        mods { infiniteportals { sourceSet sourceSets.main } }
+        runs {
+            client { client() }
+            server { server() }
+        }
+    }
+    // The mod loader before 1.20.5 finds a development mod through this variable; ModDevGradle sets only the newer property.
+    if (at('<1.20.5')) tasks.withType(JavaExec).matching { it.name in ['runClient', 'runServer'] }.configureEach {
+        environment('MOD_CLASSES', (sourceSets.main.output.classesDirs.files + [sourceSets.main.output.resourcesDir])
+            .collect { "infiniteportals%%${it}" }.join(File.pathSeparator))
+    }
+} else {
+    if (loomNeoForge) repositories { maven { url 'https://maven.neoforged.net/releases' } }
+    if (loader == 'forge' && at('<1.15')) repositories {
+        exclusiveContent {
+            forRepository { maven { url 'https://api.modrinth.com/maven' } }
+            filter { includeGroup 'maven.modrinth' }
+        }
+    }
+    dependencies {
+        minecraft "com.mojang:minecraft:${mc}"
+        loomx.applyMojangMappings()
+        if (loader == 'fabric') {
+            modImplementation "net.fabricmc:fabric-loader:${prop('deps.fabric_loader')}"
+            modImplementation "net.fabricmc.fabric-api:fabric-api:${prop('deps.fabric_api')}"
+        } else if (loader == 'neoforge') {
+            neoForge "net.neoforged:neoforge:${prop('deps.neoforge')}"
+            // NeoForge 20.2 has the Mixin of Forge 47 and no MixinExtras.
+            compileOnly annotationProcessor('io.github.llamalad7:mixinextras-common:0.4.1')
+            implementation include('io.github.llamalad7:mixinextras-neoforge:0.4.1')
+        } else {
+            forge "net.minecraftforge:forge:${mc}-${prop('deps.forge')}"
+            // Forge 28 (Minecraft 1.14.4) has no Mixin. Players install MixinBootstrap beside the mod, a ModLauncher
+            // service that brings Mixin 0.8; the development game gets it the same way.
+            if (at('<1.15')) {
+                compileOnly 'net.fabricmc:sponge-mixin:0.8.2+build.24'
+                runtimeOnly 'maven.modrinth:mixinbootstrap:1.1.0'
+            }
+            // Fabric Loader and NeoForge ship MixinExtras; Forge does not, so the jar carries it.
+            if (at('>=1.18')) {
+                compileOnly annotationProcessor('io.github.llamalad7:mixinextras-common:0.4.1')
+                implementation include('io.github.llamalad7:mixinextras-forge:0.4.1')
+            } else {
+                // A development run reads it from the game's own class path, where the jar carries it moved (see below).
+                implementation annotationProcessor('io.github.llamalad7:mixinextras-common:0.4.1')
+                forgeRuntimeLibrary 'io.github.llamalad7:mixinextras-common:0.4.1'
+            }
+        }
+    }
+    // MixinBootstrap names Mixin's options after itself; a jar names its configs in the manifest (see shadedJar).
+    if (loader == 'forge' && at('<1.15')) loom.runs.configureEach { programArgs '--mixinbootstrap.config', 'infiniteportals.mixins.json' }
+    else if (loader == 'forge') loom.forge { mixinConfig 'infiniteportals.mixins.json' }
+}
+
+// NeoForge reads the [[mixins]] table of mods.toml from 1.20.5 on; before that the manifest names the config.
+if (loader == 'neoforge' && at('<1.20.5')) tasks.named('jar') {
+    manifest.attributes('MixinConfigs': 'infiniteportals.mixins.json')
+    exclude 'META-INF/MANIFEST.MF'
+}
+
+// Forge before 1.18 cannot load a jar inside a mod, so MixinExtras goes into the jar itself, moved to a package of this
+// mod's own so that another mod's copy cannot clash with it. MixinExtrasPlugin starts it.
+def shadedMixinExtras = loader == 'forge' && at('<1.18')
+if (shadedMixinExtras) {
+    apply plugin: 'com.gradleup.shadow'
+    configurations { shade }
+    dependencies { shade('io.github.llamalad7:mixinextras-common:0.4.1') { transitive = false } }
+    // The plugin's own task would pack the whole run classpath; shadedJar packs only MixinExtras.
+    tasks.named('shadowJar') { enabled = false }
+    tasks.named('remapJar') { archiveClassifier = 'unshaded' }
+    def shadedJar = tasks.register('shadedJar', com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar) {
+        from(zipTree(tasks.named('remapJar').flatMap { it.archiveFile }))
+        configurations = [project.configurations.shade]
+        relocate 'com.llamalad7.mixinextras', 'com.malidev.infiniteportals.shaded.mixinextras'
+        exclude 'META-INF/services/javax.annotation.processing.Processor'
+        // The task writes a manifest of its own, which must still name the mixins for Forge.
+        manifest.attributes('MixinConfigs': 'infiniteportals.mixins.json')
+        archiveClassifier = ''
+    }
+    tasks.named('assemble') { dependsOn shadedJar }
+}
+
+// The same checks on every target inside a dedicated server (see SelfTest): ./gradlew :<target>:runSelftest
+// The user accepted the Minecraft EULA for these test servers; the task writes it into the test folder only.
+def selftestDir = file('build/selftest')
+if (moddev) {
+    neoForge.runs.create('selftest') {
+        server()
+        gameDirectory = selftestDir
+        systemProperty 'infiniteportals.selftest', 'true'
+        programArgument '--nogui'
+    }
+} else {
+    loom.runs.create('selftest') {
+        server()
+        runDir 'build/selftest'
+        vmArg '-Dinfiniteportals.selftest=true'
+        programArg '--nogui'
+    }
+}
+// The client half opens a game window, so run it on a virtual display: tools/headless.sh ./gradlew :<target>:runSelftestClient
+def selftestClientDir = file('build/selftestClient')
+if (moddev) {
+    neoForge.runs.create('selftestClient') {
+        client()
+        gameDirectory = selftestClientDir
+        systemProperty 'infiniteportals.selftest', 'client'
+    }
+} else {
+    loom.runs.create('selftestClient') {
+        client()
+        runDir 'build/selftestClient'
+        vmArg '-Dinfiniteportals.selftest=client'
+    }
+}
+tasks.matching { it.name == 'runSelftestClient' }.configureEach {
+    doFirst {
+        selftestClientDir.mkdirs()
+        new File(selftestClientDir, 'selftest-result.txt').delete()
+    }
+    doLast {
+        def result = new File(selftestClientDir, 'selftest-result.txt')
+        if (!result.file || result.text.trim() != 'PASS') throw new GradleException('Client self test failed: ' + (result.file ? result.text : 'no result'))
+    }
+}
+tasks.matching { it.name == 'runSelftest' }.configureEach {
+    doFirst {
+        selftestDir.mkdirs()
+        new File(selftestDir, 'world').deleteDir()
+        new File(selftestDir, 'selftest-result.txt').delete()
+        new File(selftestDir, 'eula.txt').text = 'eula=true\n'
+        new File(selftestDir, 'server.properties').text = [
+            'online-mode=false', 'level-seed=20w14infinite', 'spawn-protection=0', 'max-tick-time=-1',
+            'pause-when-empty-seconds=0', 'server-port=0', 'view-distance=3', 'simulation-distance=3', 'sync-chunk-writes=false'].join('\n') + '\n'
+    }
+    doLast {
+        def result = new File(selftestDir, 'selftest-result.txt')
+        if (!result.file || result.text.trim() != 'PASS') throw new GradleException('Self test failed: ' + (result.file ? result.text : 'no result'))
+    }
+}
+
+// Fabric's headless game test server checks the mod inside a running game: ./gradlew :<target>:runGametest
+if (loader == 'fabric') {
+    sourceSets.create('gametest') {
+        compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+        runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+    }
+    loom.runs.create('gametest') {
+        server()
+        source sourceSets.gametest
+        runDir 'build/gametest'
+        vmArg '-Dfabric-api.gametest'
+        vmArg "-Dfabric-api.gametest.report-file=${layout.buildDirectory.file('gametest.xml').get().asFile}"
+    }
+    // A real client that plays a scripted session and saves screenshots to build/clientgametest/screenshots.
+    // It opens a game window, so run it on a virtual display: ./gradlew :<target>:runClientGametest
+    loom.runs.create('clientGametest') {
+        client()
+        source sourceSets.gametest
+        runDir 'build/clientgametest'
+        vmArg '-Dfabric.client.gametest'
+    }
+    // Not a test: stages the scenes for the pictures in .github/assets/ (see ReadmeShots).
+    loom.runs.create('readmeShots') {
+        client()
+        source sourceSets.gametest
+        runDir 'build/readmeshots'
+        vmArg '-Dfabric.client.gametest'
+        vmArg '-Dinfiniteportals.readmeShots=true'
+    }
+}
+
+// The version-independent engine is compiled into every jar.
+sourceSets.main.java.srcDir rootProject.file('core/src/main/java')
+sourceSets.main.resources.srcDir rootProject.file('core/src/main/resources')
+
+java {
+    // No JDK 16 is needed: 17 compiles Minecraft 1.17 code with --release 16.
+    toolchain.languageVersion = JavaLanguageVersion.of(javaVersion == 16 ? 17 : javaVersion)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    // Porting to another version shows every error at once.
+    options.compilerArgs += ['-Xmaxerrs', '2000']
+    if (javaVersion > 8) options.release = javaVersion
+}
+
+// Every compiled class in the mixin package is a mixin, so the lists cannot drift from the sources.
+def mixinConfig = tasks.register('mixinConfig') {
+    def classes = tasks.named('compileJava').flatMap { it.destinationDirectory }
+    def output = layout.buildDirectory.file('generated/mixinConfig/infiniteportals.mixins.json')
+    inputs.dir(classes)
+    inputs.property('plugin', shadedMixinExtras)
+    outputs.file(output)
+    doLast {
+        def list = { String folder, String prefix ->
+            def found = new File(classes.get().asFile, "com/malidev/infiniteportals/mixin${folder}").list() ?: []
+            found.findAll { it.endsWith('.class') && !it.contains('$') }.collect { prefix + (it - '.class') }.sort()
+        }
+        // Mixin allows nothing but mixins in its package. The classes directly in it load on both sides,
+        // those in its client folder on clients only.
+        def config = [required: true, minVersion: '0.8', package: 'com.malidev.infiniteportals.mixin',
+            mixins: list('', ''), client: list('/client', 'client.'), injectors: [defaultRequire: 1]]
+        if (shadedMixinExtras) config.plugin = 'com.malidev.infiniteportals.MixinExtrasPlugin'
+        output.get().asFile.text = JsonOutput.prettyPrint(JsonOutput.toJson(config)) + '\n'
+    }
+}
+
+processResources {
+    def ranges = [min: prop('mc.min'), max: prop('mc.max')]
+    // Between 1.21.9 and 1.21.11 no single pack.mcmeta is right for resources and data at once. Fabric and NeoForge
+    // write the file themselves when it is missing; Forge does not, so its jar names the data format alone.
+    def splitFormats = at('>=1.21.9 <26.1')
+    def values = [
+        version       : modVersion,
+        java          : javaVersion,
+        minecraftRange: ranges.min == ranges.max ? ranges.min : ">=${ranges.min} <=${ranges.max}",
+        mavenRange    : ranges.min == ranges.max ? "[${ranges.min}]" : "[${ranges.min},${ranges.max}]",
+        loaderVersion : loader == 'fabric' ? prop('deps.fabric_loader') : sc.properties.getOrNull("deps.${loader}_min") ?: prop("deps.${loader}"),
+        // Fabric API was called "fabric" before its 2022 releases.
+        fabricApiId   : sc.properties.getOrNull('deps.fabric_api_id') ?: 'fabric-api',
+        // Unobfuscated Minecraft needs a newer Fabric Loader than the old jars asked for.
+        fabricLoaderMin: at('>=26.1') ? '0.18.6' : '0.16.14',
+        // Forge names its mod loader version after its own major version; NeoForge accepts any.
+        fmlRange      : loader == 'forge' ? "[${prop('deps.forge').split('\\.')[0]},)" : '[1,)',
+        // NeoForge before 20.4 knows a required dependency by an older key.
+        required      : at('<1.20.4') ? 'mandatory = true' : 'type = "required"',
+        // NeoForge 26.2 shows a warning screen at startup for the old key.
+        logoKey       : at('>=26.2') ? 'iconFile' : 'logoFile',
+        // Minecraft 1.21.9 replaced the single pack format with a range covering resources and data.
+        packFormat    : sc.properties.contains('pack.format') ? "\"pack_format\": ${prop('pack.format')}"
+            : splitFormats ? "\"min_format\": ${prop('pack.min')},\n    \"max_format\": ${prop('pack.min')}"
+            : "\"min_format\": ${prop('pack.min')},\n    \"max_format\": ${prop('pack.max')}",
+    ]
+    def legacyNeoForge = loader == 'neoforge' && at('<1.20.5')
+    def legacyData = at('<1.21')
+    // Minecraft 26.3 rewrote loot tables: one "condition" with a "type", and "modifier" for functions.
+    def typedLoot = at('>=26.3')
+    // The task runs without the Stonecutter extension, so these are read now.
+    def pumpkinsFirst = at('>=1.21.5')
+    def attributeData = at('>=1.21.11')
+    def worldClocks = at('>=26.1')
+    def carverSteps = at('<1.21.2')
+    // Before 1.20.5 an int provider kept its fields under "value".
+    def wrappedProviders = at('<1.20.5')
+    // Before 1.19.4 a biome named its precipitation, as the snapshot's did.
+    def namedPrecipitation = at('<1.19.4')
+    def biomeCategories = at('<1.19')
+    // Before 1.18 a dimension type named its infiniburn tag without the "#".
+    def plainInfiniburn = at('<1.18')
+    def springsAmongPlants = at('<1.17')
+    // Before 1.16 data packs held no world generation or dimension types: the three biomes are code (SnapshotBiomes),
+    // and dimensions are made as the snapshot made them (GeneratedLevels).
+    def codeWorldgen = at('<1.16')
+    inputs.properties(values)
+    inputs.property('layout', [legacyNeoForge, splitFormats, legacyData, typedLoot, pumpkinsFirst, attributeData, worldClocks, carverSteps, wrappedProviders, namedPrecipitation, biomeCategories, plainInfiniburn, springsAmongPlants, codeWorldgen])
+
+    from(mixinConfig)
+    // The snapshot's own textures and models are Mojang's, so the repository does not hold them: the build copies
+    // them out of the snapshot jar, which python3 tools/snapshot/snapshot.py fetch downloads.
+    def snapshotJar = rootProject.file('.snapshot/20w14infinite.jar')
+    inputs.file(snapshotJar).withPropertyName('snapshot')
+    doFirst { if (!snapshotJar.file) throw new GradleException("Missing ${snapshotJar}: run python3 tools/snapshot/snapshot.py fetch") }
+    // The portal's, and those of the snapshot's other blocks and items, which are this mod's.
+    def snapshotNames = ['neither_portal', 'ant', 'book_box', 'cursor', 'footprint', 'fine_item']
+    from(zipTree(snapshotJar)) {
+        snapshotNames.each { name ->
+            include "assets/minecraft/blockstates/${name}.json", "assets/minecraft/models/*/${name}.json", "assets/minecraft/models/*/${name}_*.json"
+            ['block', 'item'].each { include "assets/minecraft/textures/${it}/${name}.png", "assets/minecraft/textures/${it}/${name}.png.mcmeta", "assets/minecraft/textures/${it}/${name}_*.png" }
+        }
+        eachFile { it.path = it.path.replace('assets/minecraft/', 'assets/infiniteportals/') }
+        filesMatching('**/*.json') {
+            filter { it.replaceAll(/"(?:minecraft:)?(block|item)\/(${snapshotNames.join('|')})/, '"infiniteportals:$1/$2') }
+        }
+    }
+    // Files the hand-made dimensions read through core (see Core.snapshotFile), under a path of this mod's own.
+    from(zipTree(snapshotJar)) {
+        include 'chars.bin', 'credits.txt', 'data/minecraft/structures/*.nbt', 'data/minecraft/structures/end_city/ship.nbt'
+        eachFile { it.path = 'infiniteportals/snapshot/' + it.path }
+    }
+    // The snapshot's generated biomes take 12 copies of plains (GeneratedBiomes). From 1.19.3 plains is data in the
+    // game's jar, which the repository does not hold either; on NeoForge before 26.1 only the run classpath has it.
+    if (at('>=1.19.3')) {
+        def gameJars = configurations.compileClasspath + configurations.runtimeClasspath
+        inputs.files(gameJars).withPropertyName('gameJars')
+        doLast {
+            def plains = gameJars.findResult { jar ->
+                if (!jar.name.endsWith('.jar')) return null
+                def zip = new java.util.zip.ZipFile(jar)
+                try { def entry = zip.getEntry('data/minecraft/worldgen/biome/plains.json'); entry ? zip.getInputStream(entry).text : null } finally { zip.close() }
+            }
+            if (plains == null) throw new GradleException('No plains.json in the game jars')
+            def folder = new File(destinationDir, 'data/infiniteportals/worldgen/biome')
+            folder.mkdirs()
+            12.times { new File(folder, "generated_${it}.json").text = plains }
+        }
+    }
+    // Folders that only held files moved to their older names would otherwise be packed empty.
+    includeEmptyDirs = false
+    def metadata = [fabric: 'fabric.mod.json', forge: 'META-INF/mods.toml', neoforge: 'META-INF/neoforge.mods.toml']
+    exclude(metadata.findAll { it.key != loader }.values())
+    filesMatching(metadata.values() + ['pack.mcmeta']) { expand(values) }
+    if (legacyNeoForge) rename('neoforge.mods.toml', 'mods.toml')
+    if (splitFormats && loader != 'forge') exclude('pack.mcmeta')
+    // Item model definitions only exist from 1.21.4.
+    if (at('<1.21.4')) exclude('assets/*/items/**')
+    if (codeWorldgen) exclude('data/*/worldgen/**', 'data/*/tags/worldgen/**')
+    // Tools are told by tags from 1.17; before, the material of a block chose them.
+    if (at('<1.17')) exclude('data/minecraft/tags/block/mineable/**')
+    // The box drops what this tag holds, which Infinite Portals Addon leaves empty. Before 1.16.2 an entry could not be
+    // optional; with the addon there, the tag then fails to load, and is empty all the same.
+    def plainTags = at('<1.17')
+    doLast { if (plainTags) new File(destinationDir, 'data/infiniteportals/tags/items/book_box.json').text = '{"values": ["infiniteportals:book_box"]}\n' }
+
+    // The sources hold the current data layout; older games get it converted here.
+    eachFile { file ->
+        if (legacyData) file.path = file.path.replace('/loot_table/', '/loot_tables/').replace('/advancement/', '/advancements/')
+            .replace('/tags/block/', '/tags/blocks/').replace('/tags/item/', '/tags/items/')
+    }
+    doLast {
+        if (codeWorldgen) return
+        // The snapshot's dimensions share one dimension type per combination of its five flags (see GeneratedLevels).
+        def types = new File(destinationDir, 'data/infiniteportals/dimension_type')
+        types.mkdirs()
+        (0..31).each { flags ->
+            def type = [ultrawarm: (flags & 4) != 0, natural: (flags & 8) != 0, piglin_safe: true, respawn_anchor_works: false,
+                bed_works: (flags & 16) != 0, has_raids: true, has_skylight: (flags & 1) != 0, has_ceiling: (flags & 2) != 0,
+                coordinate_scale: 1.0, ambient_light: 0.0, logical_height: 256, effects: 'infiniteportals:generated',
+                infiniburn: '#minecraft:infiniburn_overworld', min_y: 0, height: 256,
+                monster_spawn_light_level: wrappedProviders ? [type: 'minecraft:uniform', value: [min_inclusive: 0, max_inclusive: 7]]
+                    : [type: 'minecraft:uniform', min_inclusive: 0, max_inclusive: 7], monster_spawn_block_light_limit: 15]
+            if (plainInfiniburn) type.infiniburn = 'minecraft:infiniburn_overworld'
+            // 1.21.11 turned most flags into environment attributes and draws the sky by the type's skybox. The
+            // dimension's own sky, fog, clouds and time come on top at run time (GeneratedAttributes).
+            if (attributeData) {
+                def (ultrawarm, natural, beds) = [type.remove('ultrawarm'), type.remove('natural'), type.remove('bed_works')]
+                ['piglin_safe', 'respawn_anchor_works', 'has_raids', 'effects'].each { type.remove(it) }
+                def attributes = ['minecraft:visual/fog_color': '#c0d8ff', 'minecraft:visual/sky_color': '#78a7ff',
+                    'minecraft:gameplay/piglins_zombify': false, 'minecraft:gameplay/respawn_anchor_works': false,
+                    'minecraft:gameplay/water_evaporates': ultrawarm, 'minecraft:gameplay/fast_lava': ultrawarm,
+                    'minecraft:gameplay/nether_portal_spawns_piglin': natural,
+                    'minecraft:gameplay/bed_rule': beds ? [can_set_spawn: 'always', can_sleep: 'when_dark', error_message: [translate: 'block.minecraft.bed.no_sleep']]
+                        : [can_set_spawn: 'never', can_sleep: 'never', explodes: true]]
+                if (ultrawarm) attributes['minecraft:visual/default_dripstone_particle'] = [type: 'minecraft:dripping_dripstone_lava']
+                // A cloud color with alpha is what makes the game draw clouds.
+                if (natural) attributes['minecraft:visual/cloud_color'] = '#ccffffff'
+                type += [skybox: natural ? 'overworld' : 'none', timelines: '#minecraft:in_overworld', attributes: attributes]
+                // 26.1 runs the timelines on world clocks; the dimension's own sun comes from the overworld's clock.
+                if (worldClocks) type += [has_ender_dragon_fight: false, default_clock: 'minecraft:overworld']
+            }
+            new File(types, "generated_${flags}.json").text = JsonOutput.prettyPrint(JsonOutput.toJson(type)) + '\n'
+        }
+        // A development run has no jar, so it reads the manifest from the resources folder.
+        if (legacyNeoForge) new File(destinationDir, 'META-INF/MANIFEST.MF').text = 'Manifest-Version: 1.0\nMixinConfigs: infiniteportals.mixins.json\n'
+        // 1.21.5 decorates pumpkins before sugar cane in every biome. With the old order in busy, any dimension
+        // holding busy and a vanilla biome has a cycle in its feature order, and the game will not generate it.
+        if (pumpkinsFirst) {
+            def busy = new File(destinationDir, 'data/minecraft/worldgen/biome/busy.json')
+            def swapped = busy.text.replace('"minecraft:patch_sugar_cane",\n      "minecraft:patch_pumpkin",', '"minecraft:patch_pumpkin",\n      "minecraft:patch_sugar_cane",')
+            if (swapped == busy.text) throw new GradleException('busy.json no longer lists sugar cane right before pumpkins')
+            busy.text = swapped
+        }
+        // Before 1.21.2 a biome lists its carvers by step; the snapshot's all carve air.
+        if (carverSteps) new File(destinationDir, 'data/minecraft/worldgen/biome').eachFileMatch(~/.*\.json/) { file ->
+            def biome = new JsonSlurper().parse(file)
+            biome.carvers = biome.carvers ? [air: biome.carvers] : [:]
+            if (namedPrecipitation) biome.precipitation = !biome.remove('has_precipitation') ? 'none' : biome.temperature < 0.15 ? 'snow' : 'rain'
+            // Before 1.19 every biome names a category; these are the snapshot's.
+            if (biomeCategories) biome.category = file.name == 'busy.json' ? 'taiga' : 'none'
+            // Before 1.18 a biome shaped the terrain and built its own surface, again as the snapshot's did, and
+            // axolotls had no spawn group of their own.
+            if (plainInfiniburn) {
+                def busy = file.name == 'busy.json'
+                biome.depth = busy ? 0.3 : 0.1
+                biome.scale = busy ? 0.4 : 0.2
+                biome.surface_builder = busy ? 'minecraft:grass' : 'minecraft:nope'
+                // The structures that the has_structure tags give from 1.18.
+                biome.starts = busy ? ['minecraft:mineshaft', 'minecraft:stronghold'] : []
+                biome.spawners.remove('axolotls')
+                // The features of 1.17 under their names of then. Its lakes were the snapshot's: water and lava.
+                def older = ['minecraft:lake_lava_underground': 'minecraft:lake_water', 'minecraft:lake_lava_surface': 'minecraft:lake_lava',
+                    'minecraft:monster_room_deep': null, 'minecraft:trees_taiga': 'minecraft:taiga_vegetation',
+                    'minecraft:patch_berry_rare': 'minecraft:patch_berry_decorated']
+                ['granite', 'diorite', 'andesite'].each { older["minecraft:ore_${it}_upper".toString()] = "minecraft:ore_${it}".toString(); older["minecraft:ore_${it}_lower".toString()] = null }
+                biome.features = biome.features.collect { step -> step.collect { older.containsKey(it) ? older[it] : it }.findAll { it != null } }
+                // Its default carvers were the snapshot's two.
+                if (biome.carvers.air) biome.carvers.air -= 'minecraft:cave_extra_underground'
+                // 1.16 had no geodes, tuff, glow lichen or underground water creatures, and no step of its own for
+                // springs: the snapshot ran them among the plants, right before the berry bushes.
+                if (springsAmongPlants) {
+                    biome.spawners.remove('underground_water_creature')
+                    def steps = biome.features.collect { step -> step - ['minecraft:amethyst_geode', 'minecraft:ore_tuff', 'minecraft:glow_lichen'] }
+                    if (steps.size() == 11) {
+                        def springs = steps.remove(8)
+                        def berries = steps[8].indexOf('minecraft:patch_berry_decorated')
+                        steps[8].addAll(berries < 0 ? steps[8].size() : berries, springs)
+                    }
+                    biome.features = steps
+                }
+            }
+            file.text = JsonOutput.prettyPrint(JsonOutput.toJson(biome)) + '\n'
+        }
+        // 1.21.11 moved the sky, fog and sound settings of biomes into environment attributes.
+        if (attributeData) new File(destinationDir, 'data/minecraft/worldgen/biome').eachFileMatch(~/.*\.json/) { file ->
+            def biome = new JsonSlurper().parse(file)
+            def effects = biome.effects
+            def hex = { color -> String.format('#%06x', color & 0xFFFFFF) }
+            def attributes = ['minecraft:visual/sky_color': hex(effects.remove('sky_color')), 'minecraft:visual/fog_color': hex(effects.remove('fog_color')),
+                'minecraft:visual/water_fog_color': hex(effects.remove('water_fog_color'))]
+            def mood = effects.remove('mood_sound')
+            if (mood) attributes['minecraft:audio/ambient_sounds'] = [mood: mood]
+            def volume = effects.remove('music_volume')
+            if (volume != null && volume != 1.0) attributes['minecraft:audio/music_volume'] = volume
+            effects.water_color = hex(effects.water_color)
+            if (effects.keySet() != ['water_color'] as Set) throw new GradleException("${file.name}: biome effects not converted: ${effects.keySet()}")
+            biome.attributes = attributes
+            file.text = JsonOutput.prettyPrint(JsonOutput.toJson(biome)) + '\n'
+        }
+        def data = new File(destinationDir, 'data')
+        if (!typedLoot) return
+        data.eachFileRecurse(groovy.io.FileType.FILES) { file ->
+            if (file.parentFile.parentFile.name != 'loot_table') return
+            Closure typed
+            typed = { node ->
+                if (node instanceof List) return node.collect(typed)
+                if (!(node instanceof Map)) return node
+                def out = [:]
+                node.each { key, value ->
+                    if (key == 'conditions') out.condition = value.size() == 1 ? typed(value[0]) : [type: 'minecraft:all_of', terms: value.collect(typed)]
+                    else if (key == 'functions') out.modifier = value.collect(typed)
+                    else if (key == 'condition' && value instanceof String) out.type = value == 'minecraft:block_state_property' ? 'minecraft:match_block' : value
+                    else if (key == 'function') out.type = value
+                    else out[key] = typed(value)
+                }
+                if (out.type == 'minecraft:tag') out.items = '#' + out.remove('name')
+                if (out.type == 'minecraft:match_block') {
+                    out.blocks = out.remove('block')
+                    out.state = out.remove('properties')
+                }
+                return out
+            }
+            file.text = JsonOutput.prettyPrint(JsonOutput.toJson(typed(new JsonSlurper().parse(file)))) + '\n'
+        }
+    }
+}
+
+tasks.withType(Jar).configureEach {
+    from(rootProject.file('LICENSE'))
+}

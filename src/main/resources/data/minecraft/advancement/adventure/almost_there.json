@@ -1,0 +1,29 @@
+{
+  "parent": "minecraft:adventure/root",
+  "display": {
+    "icon": {
+      "item": "minecraft:flint_and_steel",
+      "id": "minecraft:flint_and_steel"
+    },
+    "title": {
+      "translate": "advancements.adventure.almost_there.title"
+    },
+    "description": {
+      "translate": "advancements.adventure.almost_there.description"
+    },
+    "frame": "challenge",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "count": {
+      "trigger": "minecraft:impossible"
+    }
+  },
+  "requirements": [
+    [
+      "count"
+    ]
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "infiniteportals",
+  "version": "${version}",
+  "name": "Infinite Portals Port",
+  "description": "Ports the infinite portals of Minecraft's April Fools snapshot 20w14∞ into the game.",
+  "authors": [
+    "malidev"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "contact": {
+    "sources": "https://github.com/malithedeveloper/infiniteportals",
+    "issues": "https://github.com/malithedeveloper/infiniteportals/issues"
+  },
+  "entrypoints": {
+    "main": [
+      "com.malidev.infiniteportals.fabric.FabricEntry"
+    ],
+    "client": [
+      "com.malidev.infiniteportals.fabric.FabricClientEntry"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${fabricLoaderMin}",
+    "minecraft": "${minecraftRange}",
+    "java": ">=${java}",
+    "${fabricApiId}": "*"
+  },
+  "mixins": [
+    "infiniteportals.mixins.json"
+  ],
+  "icon": "assets/infiniteportals/icon.png"
+}

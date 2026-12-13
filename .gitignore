@@ -1,0 +1,15 @@
+.gradle/
+**/.gradle/
+**/build/
+**/run/
+**/runs/
+.idea/
+*.iml
+.vscode/
+local.properties
+__pycache__/
+*.pyc
+*.log
+.snapshot/
+*.kate-swp
+.github/development.md

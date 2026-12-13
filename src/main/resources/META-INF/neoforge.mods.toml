@@ -1,0 +1,26 @@
+modLoader = "javafml"
+loaderVersion = "${fmlRange}"
+license = "MIT"
+issueTrackerURL = "https://github.com/malithedeveloper/infiniteportals/issues"
+[[mods]]
+modId = "infiniteportals"
+version = "${version}"
+displayName = "Infinite Portals Port"
+${logoKey} = "assets/infiniteportals/icon.png"
+authors = "malidev"
+description = "Ports the infinite portals of Minecraft's April Fools snapshot 20w14∞ into the game."
+[[dependencies.infiniteportals]]
+modId = "neoforge"
+${required}
+versionRange = "[${loaderVersion},)"
+ordering = "NONE"
+side = "BOTH"
+[[dependencies.infiniteportals]]
+modId = "minecraft"
+${required}
+versionRange = "${mavenRange}"
+ordering = "NONE"
+side = "BOTH"
+
+[[mixins]]
+config = "infiniteportals.mixins.json"

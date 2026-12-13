@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "infiniteportals",
+    "name": "Infinite Portals Port",
+    "description": "Ports the infinite portals of Minecraft's April Fools snapshot 20w14infinite into the game.",
+    "version": "${version}",
+    "mcversion": "${mcversion}",
+    "authorList": ["malidev"],
+    "url": "https://github.com/malithedeveloper/infiniteportals",
+    "logoFile": "assets/infiniteportals/icon.png"
+  }
+]

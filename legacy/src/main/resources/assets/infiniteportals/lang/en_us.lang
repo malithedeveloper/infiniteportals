@@ -1,0 +1,11 @@
+tile.infiniteportals.neither_portal.name=Neither Portal
+tile.infiniteportals.ant.name=An Ant
+tile.infiniteportals.book_box.name=Box of Infinite Books
+tile.infiniteportals.cursor.name=Cursor
+item.infiniteportals.footprint.name=Footprint
+item.infiniteportals.fine_item.name=A Very Fine Item
+stat.infiniteportals.change_dimension=Dimensions changes
+achievement.infiniteportals.almost_there=Almost there
+achievement.infiniteportals.almost_there.desc=Visited over billion dimensions
+advancements.adventure.almost_there.title=Almost there
+advancements.adventure.almost_there.description=Visited over billion dimensions

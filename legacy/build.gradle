@@ -1,0 +1,195 @@
+// Builds one Forge target for Minecraft 1.7.10 to 1.12.2. Unimined is the one maintained tool that still sets these up.
+plugins {
+    id 'xyz.wagyourtail.unimined' version '1.4.1' apply false
+}
+
+apply plugin: 'java'
+apply plugin: 'xyz.wagyourtail.unimined'
+
+def mc = sc.current.version
+def prop = { String name -> sc.properties.get(name) }
+// The version is written down once, in the main build's gradle.properties.
+def modVersion = { def p = new Properties(); rootProject.file('../gradle.properties').withInputStream { p.load(it) }; p.getProperty('mod_version') }()
+
+version = modVersion
+// The Unimined server run doubles as the self test when that is what was asked for.
+def selftest = gradle.startParameter.taskNames.any { it.endsWith('runSelftest') }
+def selftestDir = layout.buildDirectory.dir('selftest').get().asFile
+def selftestClient = gradle.startParameter.taskNames.any { it.endsWith('runSelftestClient') }
+def selftestClientDir = layout.buildDirectory.dir('selftestClient').get().asFile
+base { archivesName = "infiniteportals-forge-${mc}" }
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.wagyourtail.xyz/releases' }
+    maven { url = 'https://repo.spongepowered.org/maven' }
+}
+
+unimined.minecraft {
+    version mc
+    mappings {
+        searge()
+        mcp('stable', prop('deps.mcp'))
+    }
+    minecraftForge { loader prop('deps.forge') }
+    // ./gradlew :<target>:runSelftest runs the dedicated server with the self test (see SelfTest), which stops it.
+    // The runs play in the build folder, each in its own.
+    runs.config('server') {
+        workingDir(selftest ? selftestDir : layout.buildDirectory.dir('run/server').get().asFile)
+        if (selftest) jvmArgs('-Dinfiniteportals.selftest=true')
+    }
+    // A client joins a running server for its part: ./gradlew :<target>:runSelftestClient -PselftestServer=HOST:PORT
+    runs.config('client') {
+        workingDir(selftestClient ? selftestClientDir : layout.buildDirectory.dir('run/client').get().asFile)
+        if (selftestClient) {
+            def (host, port) = project.property('selftestServer').toString().tokenize(':')
+            jvmArgs('-Dinfiniteportals.selftest=true')
+            args('--server', host, '--port', port)
+        }
+    }
+}
+
+tasks.register('runSelftestClient') {
+    dependsOn('runClient')
+    doLast {
+        def result = new File(selftestClientDir, 'selftest-result.txt')
+        if (!result.file || result.text.trim() != 'PASS') throw new GradleException('Client self test failed: ' + (result.file ? result.text : 'no result'))
+    }
+}
+tasks.matching { it.name == 'runClient' && selftestClient }.configureEach {
+    doFirst {
+        selftestClientDir.mkdirs()
+        new File(selftestClientDir, 'selftest-result.txt').delete()
+    }
+}
+
+// Unimined's development game scans its whole class path for coremods, and the game jar of Forge 1.7.10 to 1.11.2 names
+// FML's tweaker in its manifest, so FML would start a second time and stop. The runs get a copy without that line,
+// which the 1.12.2 jar already lacks.
+tasks.matching { it.name in ['runServer', 'runClient'] }.configureEach { run ->
+    doFirst {
+        def game = run.classpath.files.find { it.name.contains('-merged+') && it.name.endsWith('.jar') }
+        if (game == null) return
+        def manifest = new java.util.zip.ZipFile(game).withCloseable { it.getInputStream(it.getEntry('META-INF/MANIFEST.MF')).text }
+        if (!manifest.contains('TweakClass:')) return
+        def copy = layout.buildDirectory.file("run/${game.name}").get().asFile
+        if (!copy.file || copy.lastModified() < game.lastModified()) {
+            copy.parentFile.mkdirs()
+            new java.util.zip.ZipFile(game).withCloseable { from ->
+                new java.util.zip.ZipOutputStream(copy.newOutputStream()).withCloseable { to ->
+                    from.entries().each { entry ->
+                        def bytes = from.getInputStream(entry).bytes
+                        if (entry.name == 'META-INF/MANIFEST.MF') bytes = manifest.replace('TweakClass:', 'Tweak-Class:').getBytes('UTF-8')
+                        to.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+                        to.write(bytes)
+                        to.closeEntry()
+                    }
+                }
+            }
+        }
+        run.classpath = run.classpath.filter { it != game } + files(copy)
+    }
+}
+
+tasks.register('runSelftest') {
+    dependsOn('runServer')
+    doLast {
+        def result = new File(selftestDir, 'selftest-result.txt')
+        if (!result.file || result.text.trim() != 'PASS') throw new GradleException('Self test failed: ' + (result.file ? result.text : 'no result'))
+    }
+}
+tasks.matching { it.name == 'runServer' && selftest }.configureEach {
+    doFirst {
+        selftestDir.mkdirs()
+        new File(selftestDir, 'world').deleteDir()
+        new File(selftestDir, 'selftest-result.txt').delete()
+        new File(selftestDir, 'eula.txt').text = 'eula=true\n'
+        new File(selftestDir, 'server.properties').text = ['online-mode=false', 'level-seed=20w14infinite', 'spawn-protection=0',
+            'max-tick-time=-1', 'server-port=0', 'view-distance=3'].join('\n') + '\n'
+    }
+}
+
+// Minecraft 1.13 flattened the blocks and rebuilt dimensions, world generation, commands and networking; its code is a
+// package of its own.
+def flattened = sc.current.parsed >= '1.13'
+sourceSets.main.java.exclude(flattened ? 'com/malidev/infiniteportals/legacy/**' : 'com/malidev/infiniteportals/flattened/**')
+// The version-independent engine is compiled into every jar.
+sourceSets.main.java.srcDir rootProject.file('../core/src/main/java')
+// The main build's icon and core's tables; its metadata and data files are for newer versions.
+sourceSets.main.resources.srcDir rootProject.file('../src/main/resources')
+sourceSets.main.resources.srcDir rootProject.file('../core/src/main/resources')
+
+java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 8
+    options.compilerArgs.add('-Xlint:-options')
+}
+
+processResources {
+    // From 1.13 on, Forge reads the main build's mods.toml and pack.mcmeta.
+    def values = [version: modVersion, mcversion: mc, fmlRange: "[${prop('deps.forge').split('\\.')[0]},)", loaderVersion: prop('deps.forge'),
+        mavenRange: "[${mc}]", packFormat: '"pack_format": 4']
+    inputs.properties(values)
+    exclude('fabric.mod.json', 'META-INF/neoforge.mods.toml')
+    // Of the main build's data, 1.13.2 takes the advancement, in its folder. Its blocks drop themselves without loot tables.
+    def flattenedData = ['data/minecraft/advancement/']
+    exclude { e -> e.path.startsWith('data/') && !(flattened && flattenedData.any { e.path.startsWith(it) || it.startsWith(e.path + '/') }) }
+    if (flattened) eachFile { it.path = it.path.replace('/advancement/', '/advancements/') }
+    // Item definitions are for 1.21.4 on; language files were JSON from 1.13.
+    exclude('assets/infiniteportals/items/**')
+    if (flattened) exclude('mcmod.info', 'infiniteportals/legacy_blocks.txt', '**/*.lang')
+    else exclude('META-INF/**', 'pack.mcmeta', '**/lang/*.json')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    filesMatching(['mcmod.info', 'META-INF/mods.toml', 'pack.mcmeta']) { expand(values) }
+    // The snapshot's portal model and texture, from the snapshot jar as in the main build, at the paths of these versions.
+    def snapshotJar = rootProject.file('../.snapshot/20w14infinite.jar')
+    inputs.file(snapshotJar).withPropertyName('snapshot')
+    doFirst { if (!snapshotJar.file) throw new GradleException("Missing ${snapshotJar}: run python3 tools/snapshot/snapshot.py fetch") }
+    from(zipTree(snapshotJar)) {
+        include 'assets/minecraft/blockstates/neither_portal.json', 'assets/minecraft/models/block/neither_portal_*.json',
+            'assets/minecraft/textures/block/neither_portal.png', 'assets/minecraft/textures/block/neither_portal.png.mcmeta'
+        // The snapshot's other blocks and items. 1.7.10 shows them by their textures alone.
+        def names = ['ant', 'book_box', 'cursor', 'footprint', 'fine_item']
+        names.each { name ->
+            if (sc.current.parsed >= '1.8') include "assets/minecraft/blockstates/${name}.json", "assets/minecraft/models/*/${name}.json", "assets/minecraft/models/*/${name}_*.json"
+            ['block', 'item'].each { include "assets/minecraft/textures/${it}/${name}.png", "assets/minecraft/textures/${it}/${name}.png.mcmeta", "assets/minecraft/textures/${it}/${name}_*.png" }
+        }
+        // Before 1.13 the game has no model of a command block's faces to build on; the snapshot's goes along.
+        if (!flattened && sc.current.parsed >= '1.8') include 'assets/minecraft/models/block/template_command_block.json'
+        // Before 1.13 the folders of block models and textures were named apart.
+        def models = flattened ? 'block/' : '', textures = flattened ? 'block/' : 'blocks/'
+        eachFile { it.path = it.path.replace('assets/minecraft/', 'assets/infiniteportals/').replace('textures/block/', "textures/${textures}").replace('textures/item/', flattened ? 'textures/item/' : 'textures/items/') }
+        def old = sc.current.parsed < '1.9'
+        filesMatching('**/*.json') {
+            filter { String line ->
+                line = line.replace('minecraft:block/neither_portal', "infiniteportals:${models}neither_portal").replace('"block/neither_portal', "\"infiniteportals:${textures}neither_portal")
+                if (flattened) return line.replaceAll(/"(?:minecraft:)?(block|item)\/(${names.join('|')})/, '"infiniteportals:$1/$2')
+                // A blockstate names a block model without its folder, and a block without properties as normal.
+                line.replaceAll(/"model": "minecraft:block\/((?:ant|book_box|cursor)\w*)"/, '"model": "infiniteportals:$1"').replaceAll(/^(\s*)"": /, '$1"normal": ')
+                    .replaceAll(/"parent": "(?:minecraft:)?block\/((?:ant|book_box|cursor|template_command_block)\w*)"/, '"parent": "infiniteportals:block/$1"')
+                    .replaceAll(/"(?:minecraft:)?block\/((?:ant|book_box|cursor)\w*)"/, '"infiniteportals:blocks/$1"')
+                    .replaceAll(/"(?:minecraft:)?item\/((?:footprint|fine_item)\w*)"/, '"infiniteportals:items/$1"')
+                    .replace('"minecraft:block/oak_planks"', '"minecraft:blocks/planks_oak"')
+                    // 1.8 has neither of these parents; its nearest are a plain cube and the flat item.
+                    .replace('"block/cube_directional"', old ? '"block/cube"' : '"block/cube_directional"')
+                    .replaceAll(/"(?:minecraft:)?item\/generated"/, old ? '"builtin/generated"' : '"item/generated"')
+            }
+        }
+    }
+    // 1.12 reads a mod's advancements from its assets, under the mod's name.
+    if (!flattened && sc.current.parsed >= '1.12') from(rootProject.file('../src/main/resources/data/minecraft/advancement')) { into 'assets/infiniteportals/advancements' }
+    from(zipTree(snapshotJar)) {
+        include 'chars.bin', 'credits.txt', 'data/minecraft/structures/*.nbt', 'data/minecraft/structures/end_city/ship.nbt'
+        eachFile { it.path = 'infiniteportals/snapshot/' + it.path }
+    }
+    includeEmptyDirs = false
+    // Before 1.11 a language file is named with a capital country.
+    if (sc.current.parsed < '1.11') rename('en_us.lang', 'en_US.lang')
+}
+
+// Only the first jar takes the license; the release jar is made from that one and inherits it.
+tasks.named('jar') {
+    from(rootProject.file('../LICENSE'))
+}

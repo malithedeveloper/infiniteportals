@@ -1,0 +1,6 @@
+{
+  "pack": {
+    "description": "Infinite Portals Port resources",
+    ${packFormat}
+  }
+}
